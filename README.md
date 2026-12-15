@@ -55,6 +55,8 @@ both user guides describe the same features and setup flow.
 - Per-target always-include and exclude lists
 - A single enable switch that fully pauses monitoring and synchronization
 - Event-driven dashboard and HomeKit detection where Home Assistant supports it
+- Selected entity discovery and capability-change detection, with missing
+  sensor States reported as pending while healthy devices continue to sync
 - Startup reconciliation, with a 60-second fallback poll for remote sources that do not
   expose a suitable change event
 - Two-second event coalescing to avoid repeated writes during rapid changes
@@ -68,6 +70,28 @@ both user guides describe the same features and setup flow.
 The integration changes platform exposure configuration only. It never turns a
 light or switch on or off and never controls locks, alarms, climate devices,
 cameras, or media playback.
+
+Continuous synchronization includes a fresh dashboard audit every 15 seconds,
+a target health audit every five minutes, and bounded failure backoff from
+15 seconds to five minutes. Missing sensor/binary-sensor States retain their
+configured exposure and are reported separately from unsupported devices.
+Discovery events and health audits compare device metadata and readiness.
+Google receives a fresh request on startup, global YAML reload, manual sync
+and source or discovery changes. Connectivity changes alone do not resend
+an unchanged device list. Missing controls still block
+validation. Automatic recovery depends on Home Assistant, the platform APIs,
+and supported device capabilities remaining available; controller visibility
+requires independent verification.
+
+Matterbridge receives an exact entity-only whiteList. With matterbridge-hass
+1.6.1 (the split list was removed in 1.7.0), selected entities linked
+to an HA device are also written to splitEntities so the plugin can register
+them individually without allowing every entity on their parent device.
+The health audit repairs split mapping drift even when the source is unchanged;
+label filters remain empty, and both lists are independently read back.
+Changed split mappings use a backed-up process restart with generation checks.
+Pre-existing HomeKit scope conflicts remain pending for owner review while
+healthy targets continue; the integration does not modify unowned entries.
 
 ## Requirements
 
@@ -171,7 +195,8 @@ explicitly lifecycle-managed HomeKit side accessory leaves the source, the
 integration may remove its Home Assistant Config Entry, but Apple Home may
 still require the owner to remove its unavailable tile manually.
 
-Rapid source events are combined for two seconds. Every enabled configuration
+Rapid source events share a fixed two-second window. An event during an
+active scan schedules another pass, including during startup. Every enabled configuration
 runs one full source scan when Home Assistant or the integration starts.
 Dashboard and HomeKit sources use change events where possible and retain a
 five-minute no-op target health reconciliation so target-side drift cannot remain
@@ -295,6 +320,12 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), then run:
 ```bash
 python tests/simulate_acceptance.py
 python tests/simulate_adapter_acceptance.py
+python tests/test_durable_sync.py
+python tests/test_event_reliability.py
+python tests/test_automatic_exposure.py
+python tests/test_notifications.py
+python tests/test_models.py
+python tests/test_sources.py
 python tests/simulate_config_flow_acceptance.py
 python tests/validate_translations.py
 python tests/test_homekit_lifecycle.py

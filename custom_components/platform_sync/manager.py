@@ -6,12 +6,18 @@ import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
+import json
 import logging
 from typing import Any
 
 from homeassistant import config_entries
 from homeassistant.components.lovelace.const import EVENT_LOVELACE_UPDATED
-from homeassistant.const import EVENT_CALL_SERVICE, EVENT_HOMEASSISTANT_STARTED
+from homeassistant.const import (
+    EVENT_CALL_SERVICE,
+    EVENT_HOMEASSISTANT_STARTED,
+    EVENT_STATE_CHANGED,
+)
 from homeassistant.core import CoreState, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -45,6 +51,7 @@ from .homekit_lifecycle import (
 from .homekit_pairing import (
     HomeKitAccessoryCreateCancelled,
     HomeKitAccessoryCreateError,
+    HomeKitExposureConflictError,
     ManualPairingRequirement,
     async_create_homekit_accessory,
     homekit_entry_entities,
@@ -72,13 +79,17 @@ from .targets import (
     _google_native_sync_payload_snapshot,
     _request_google_sync,
     google_native_unrepresentable_entities,
+    google_deferred_state_entities,
+    homekit_external_entities,
     homekit_new_accessory_mode_entities,
     homekit_managed_main_entry_id,
     matter_native_unrepresentable_entities,
     async_prepare_target,
     async_read_target,
     async_recover_homekit_runtime,
+    async_refresh_missing_media,
     async_recover_matter_runtime,
+    async_rediscover_matter,
     async_restore_target,
     async_validate_target,
 )
@@ -111,6 +122,37 @@ MATTER_RECOVERY_STARTUP_GRACE_SECONDS = 180.0
 MATTER_RECOVERY_MIN_FAILURE_SECONDS = 30.0
 MATTER_RECOVERY_MIN_FAILURE_COUNT = 2
 MATTER_RECOVERY_GUARDS_KEY = "matter_recovery_guards"
+EXPOSURE_ATTRIBUTES = (
+    "device_class", "supported_features", "temperature_unit", "friendly_name",
+    "restored", "supported_color_modes", "hvac_modes", "source_list",
+    "unit_of_measurement", "options", "min_temp", "max_temp",
+)
+REFRESH_REASONS = {"startup_scan", "homeassistant_reload_all", "service_sync_now"}
+
+
+def _merge_reason(previous: str | None, incoming: str) -> str:
+    """All events re-read every target. Retain mandatory refresh semantics."""
+    if previous == "startup_scan" or incoming == "startup_scan":
+        return "startup_scan"
+    if previous in REFRESH_REASONS:
+        return previous
+    return incoming
+
+
+def _google_signature(
+    hass: HomeAssistant, desired: frozenset[str], deferred: frozenset[str]
+) -> str:
+    """Fingerprint discovery data only. On/off and connectivity are telemetry."""
+    states = getattr(hass, "states", {})
+    records = []
+    for entity_id in sorted(desired):
+        state = states.get(entity_id)
+        attrs = getattr(state, "attributes", {})
+        records.append((
+            entity_id, entity_id in deferred, state is not None,
+            [attrs.get(key) for key in EXPOSURE_ATTRIBUTES],
+        ))
+    return hashlib.sha256(json.dumps(records, default=str).encode()).hexdigest()
 
 
 @dataclass(slots=True)
@@ -144,6 +186,8 @@ class MatterRecoveryGuard:
     last_attempt: float | None = None
     active_token: object | None = None
     process_restart_attempted: bool = False
+    # Retain one rediscovery attempt per unresolved endpoint across reloads.
+    rediscovered: dict[str, tuple[Any, ...]] = field(default_factory=dict)
 
 
 def _matter_recovery_guard(
@@ -190,7 +234,6 @@ class PlatformSyncManager:
         )
         self._lock = asyncio.Lock()
         self._debounce_task: asyncio.Task[None] | None = None
-        self._reconcile_active = False
         self._retry_backoff_active = False
         self._pending_reason: str | None = None
         self._startup_scan_pending = False
@@ -206,10 +249,16 @@ class PlatformSyncManager:
         self._matter_recovery_guard = _matter_recovery_guard(hass, config)
         self._matter_transaction_restart_reserved = False
         self._started_at: float | None = None
+        self._waiting_for_core_start = False
         self._matter_failure_count = 0
         self._matter_failure_first_at: float | None = None
         self._google_noop_request_sync_fingerprint: str | None = None
         self._google_noop_request_sync_result: dict[str, Any] = {}
+        self._google_refresh_pending = False
+        self._google_noop_signature: str | None = None
+        self._applied_google_signature: str | None = None
+        self._matter_awaiting_state: set[str] = set()
+        self._media_refresh_attempts: set[tuple[str, str]] = set()
         self._homekit_prune_signature: tuple[str, tuple[tuple[Any, ...], ...]] | None = None
         self._homekit_prune_first_seen: float | None = None
         self._homekit_prune_unsubscribe: Callable[[], None] | None = None
@@ -223,6 +272,9 @@ class PlatformSyncManager:
     ) -> None:
         """Cache only registry objects that can affect the current plan."""
         watched_entities = source_entities | provenance_entities
+        for platform in self.config.targets:
+            watched_entities |= self.config.user_rules[platform].include
+            watched_entities |= self.config.locked_rules[platform].include
         watched_devices: set[str] = set()
         registry = er.async_get(self.hass)
         registry_get = getattr(registry, "async_get", None)
@@ -519,7 +571,7 @@ class PlatformSyncManager:
                     device_name=str(name or entity_id),
                     action=(
                         (
-                            "開啟 Home Assistant 的 HomeKit 配對通知，再到 Apple Home 加入 accessory。"
+                            "已建立獨立 HomeKit 配件，請開啟 HA 的 HomeKit 配對通知，再到 Apple 家庭加入此配件。"
                             if paired is False
                             else "先在 Apple Home 確認 accessory 是否已存在；只有尚未配對時才加入。"
                         )
@@ -588,6 +640,8 @@ class PlatformSyncManager:
     async def async_start(self) -> None:
         """Start only when the master switch is enabled."""
         self._stopping = False
+        self._waiting_for_core_start = False
+        self.state.startup_scan_completed = None
         restart_required_ids = set(
             getattr(
                 self.config,
@@ -619,6 +673,9 @@ class PlatformSyncManager:
         # settle before Platform Sync reads every source and target again.
         self._unsubscribers.append(
             self.hass.bus.async_listen(EVENT_CALL_SERVICE, self._handle_service_call)
+        )
+        self._unsubscribers.append(
+            self.hass.bus.async_listen(EVENT_STATE_CHANGED, self._handle_state_availability)
         )
         entity_registry_watched = False
         if self.config.source_kind is SourceKind.DASHBOARD:
@@ -707,6 +764,7 @@ class PlatformSyncManager:
             self.schedule("startup_scan")
         else:
             startup_unsubscribe: Callable[[], None]
+            self._waiting_for_core_start = True
 
             @callback
             def handle_started(event: Any) -> None:
@@ -715,6 +773,7 @@ class PlatformSyncManager:
                 # a later config-entry reload does not try to remove it twice.
                 if startup_unsubscribe in self._unsubscribers:
                     self._unsubscribers.remove(startup_unsubscribe)
+                self._waiting_for_core_start = False
                 self._started_at = asyncio.get_running_loop().time()
                 self.schedule("startup_scan")
 
@@ -861,6 +920,29 @@ class PlatformSyncManager:
         self.schedule("homeassistant_reload_all")
 
     @callback
+    def _handle_state_availability(self, event: Any) -> None:
+        """Retry selected discovery/type changes without syncing telemetry."""
+        data = getattr(event, "data", None)
+        if not isinstance(data, Mapping):
+            return
+        if data.get("entity_id") not in self._registry_watch_entity_ids:
+            return
+        old, new = data.get("old_state"), data.get("new_state")
+        if old is None or new is None:
+            self.schedule("entity_availability_changed")
+            return
+        if any(
+            old.attributes.get(key) != new.attributes.get(key)
+            for key in EXPOSURE_ATTRIBUTES
+        ):
+            self.schedule("entity_availability_changed")
+        elif (
+            old.state in {"unknown", "unavailable"}
+            and new.state not in {"unknown", "unavailable"}
+        ):
+            self.schedule("entity_availability_changed")
+
+    @callback
     def _handle_event(self, event: Any) -> None:
         event_type = getattr(event, "event_type", "event")
         if event_type == EVENT_LOVELACE_UPDATED:
@@ -883,10 +965,15 @@ class PlatformSyncManager:
                 if isinstance(event_data, Mapping)
                 else None
             )
+            changes = event_data.get("changes") if isinstance(event_data, Mapping) else None
+            previous = event_data.get("old_entity_id") if isinstance(event_data, Mapping) else None
+            if not previous and isinstance(changes, Mapping):
+                previous = changes.get("entity_id")
             if (
                 self._registry_watch_entity_ids
                 and isinstance(entity_id, str)
                 and entity_id not in self._registry_watch_entity_ids
+                and not (isinstance(previous, str) and previous in self._registry_watch_entity_ids)
             ):
                 return
         elif event_type == dr.EVENT_DEVICE_REGISTRY_UPDATED:
@@ -929,7 +1016,7 @@ class PlatformSyncManager:
     async def _handle_source_audit(self, now: Any) -> None:
         """Schedule reconciliation only when the dashboard fingerprint changed."""
         del now
-        if not self.config.enabled or self._stopping:
+        if not self.config.enabled or self._stopping or self._waiting_for_core_start:
             return
         try:
             source = await async_read_source(self.hass, self.config)
@@ -1047,6 +1134,62 @@ class PlatformSyncManager:
         self._clear_matter_recovery_episode()
         return runtime
 
+    async def _rediscover_recovered_matter(
+        self, runtime: dict[str, Any], desired: frozenset[str], *, refreshed: bool
+    ) -> dict[str, Any]:
+        """Batch one rediscovery after an observed startup omission recovers."""
+        if not runtime.get("process_restart_for_updates"):
+            self._matter_awaiting_state.clear()
+            return runtime
+        pending = set(runtime.get("pending_endpoint_entities", ())) & desired
+        pending.difference_update(matter_native_unrepresentable_entities(desired))
+        if refreshed:
+            self._matter_awaiting_state.clear()
+        self._matter_awaiting_state.intersection_update(pending)
+        attempted = self._matter_recovery_guard.rediscovered
+        for entity_id in attempted.keys() - pending:
+            attempted.pop(entity_id)
+        blocked = set(runtime.get("rediscovery_blocked_entities", ()))
+        ready: dict[str, tuple[Any, ...]] = {}
+        for entity_id in pending:
+            state = self.hass.states.get(entity_id)
+            if state is None or (
+                state.state == "unavailable" and state.attributes.get("restored") is True
+            ):
+                self._matter_awaiting_state.add(entity_id)
+            elif entity_id in blocked:
+                # A later name/class fix can make the split eligible again.
+                self._matter_awaiting_state.add(entity_id)
+            elif state.state not in {"unavailable", "unknown"} and not state.attributes.get("restored"):
+                identity = tuple(
+                    state.attributes.get(key)
+                    for key in ("friendly_name", "device_class", "supported_features")
+                )
+                if attempted.get(entity_id) == identity:
+                    continue
+                if entity_id in self._matter_awaiting_state or entity_id in attempted:
+                    ready[entity_id] = identity
+        if not ready:
+            return runtime
+        token = self._reserve_matter_recovery_episode()
+        if token is None:
+            return runtime  # Health audit retries the batch after the cooldown.
+
+        def reserve() -> bool:
+            if not self._before_matter_process_restart(token):
+                return False
+            attempted.update(ready)
+            self._matter_awaiting_state.difference_update(ready)
+            return True
+
+        await async_rediscover_matter(
+            self.hass, self.config, desired, frozenset(ready), reserve
+        )
+        self._clear_matter_recovery_episode()
+        return await async_validate_target(
+            self.hass, self.config, TargetPlatform.MATTER, desired
+        )
+
     async def _async_read_source_with_recovery(
         self, *, background: bool
     ) -> SourceSnapshot:
@@ -1111,6 +1254,12 @@ class PlatformSyncManager:
             )
             if runtime is None:
                 raise
+            # Recovery verifies the old allowlist only. Re-read registry-based
+            # splits and endpoints even when the dashboard has not changed.
+            if runtime.get("process_generation_verified"):
+                runtime = await async_validate_target(
+                    self.hass, self.config, platform, expected
+                )
         if platform is TargetPlatform.MATTER:
             self._clear_matter_recovery_episode()
         return runtime
@@ -1131,33 +1280,16 @@ class PlatformSyncManager:
     @callback
     def schedule(self, reason: str) -> None:
         """Debounce several rapid source updates into one reconciliation."""
-        if not self.config.enabled or self._stopping:
+        if not self.config.enabled or self._stopping or self._waiting_for_core_start:
             return
         if reason == "startup_scan":
             self._startup_scan_pending = True
             self._startup_scan_required = True
         if self._debounce_task and not self._debounce_task.done():
-            if self._reconcile_active:
-                # A target update can synchronously emit a HomeKit config-entry
-                # event.  Queue one follow-up instead of cancelling the running
-                # transaction from inside its own task.
-                if self._startup_scan_required and reason != "startup_scan":
-                    return
-                self._pending_reason = reason
-                return
-            if self._retry_backoff_active:
-                # Polls and push events must not cancel the bounded fault
-                # backoff and turn a persistent outage into a hot loop.
-                if self._startup_scan_required and reason != "startup_scan":
-                    return
-                self._pending_reason = reason
-                return
-            if self._startup_scan_required and reason != "startup_scan":
-                # The mandatory startup scan will read the latest source.  Do
-                # not let an event storm replace its retry generation before
-                # the completion marker has been recorded.
-                return
-            self._debounce_task.cancel()
+            # Never move the deadline or cancel a transaction. A change after
+            # the source read, including during startup, needs another pass.
+            self._pending_reason = _merge_reason(self._pending_reason, reason)
+            return
         coroutine = self._delayed_reconcile(reason)
         if self._entry is not None:
             self._debounce_task = self._entry.async_create_background_task(
@@ -1190,24 +1322,35 @@ class PlatformSyncManager:
         startup_cycle_active = reason == "startup_scan"
         try:
             while self.config.enabled and not self._stopping:
+                # Do not sleep through the end of the Matter startup grace
+                # period. Retain both minimum observation and cooldown guards.
+                if self._retry_backoff_active and self._started_at is not None and (
+                    self._matter_failure_first_at is not None
+                ):
+                    remaining = max(
+                        self._started_at + MATTER_RECOVERY_STARTUP_GRACE_SECONDS,
+                        self._matter_failure_first_at + MATTER_RECOVERY_MIN_FAILURE_SECONDS,
+                    ) - asyncio.get_running_loop().time()
+                    if 0 < remaining < delay:
+                        delay = max(1.0, remaining)
                 await asyncio.sleep(delay)
                 self._retry_backoff_active = False
+                if self._pending_reason is not None:
+                    current_reason = _merge_reason(current_reason, self._pending_reason)
+                    self._pending_reason = None
                 if current_reason == "startup_scan":
                     self._startup_scan_pending = False
                     startup_cycle_active = True
-                self._reconcile_active = True
-                try:
-                    result = await self.async_reconcile(
-                        reason=current_reason,
-                        apply=True,
-                        _background=True,
-                    )
-                finally:
-                    self._reconcile_active = False
+                result = await self.async_reconcile(
+                    reason=current_reason,
+                    apply=True,
+                    _background=True,
+                )
                 if (
-                    result["status"] != "error"
+                    result["status"] not in {"error", "stopped", "disabled", "homekit_restart_required"}
                     and self._startup_scan_required
                     and startup_cycle_active
+                    and not self._startup_scan_pending
                 ):
                     self.state.startup_scan_completed = (
                         self.state.last_run
@@ -1297,6 +1440,10 @@ class PlatformSyncManager:
                 }
             self.state.status = "running"
             self.state.last_reason = reason
+            if apply and reason in REFRESH_REASONS:
+                # Even an early source/target failure must preserve this
+                # request when the worker retries under a different reason.
+                self._google_refresh_pending = True
             self.state.error = None
             self.state.error_stage = None
             error_stage = "source_read"
@@ -1316,12 +1463,14 @@ class PlatformSyncManager:
                     source.entities, dynamic_homekit_exclude
                 )
                 homekit_accessory_deferred = frozenset()
+                homekit_external = frozenset()
                 homekit_logical_plan: TargetPlan | None = None
                 homekit_prune_candidates: tuple[Any, ...] = ()
                 homekit_prune_candidate_ids: frozenset[str] = frozenset()
                 homekit_prune_ready = False
                 matter_pairing_entities: frozenset[str] = frozenset()
                 google_unrepresentable_entities: frozenset[str] = frozenset()
+                google_deferred_entities: frozenset[str] = frozenset()
                 matter_unrepresentable_entities: frozenset[str] = frozenset()
                 plans: dict[TargetPlatform, TargetPlan] = {}
                 runtime: dict[TargetPlatform, dict[str, Any]] = {}
@@ -1344,6 +1493,18 @@ class PlatformSyncManager:
                         else frozenset(),
                     )
                     if platform is TargetPlatform.HOMEKIT:
+                        homekit_external = homekit_external_entities(
+                            self.hass, self.config, plan.desired
+                        )
+                        if homekit_external:
+                            managed_desired = plan.desired - homekit_external
+                            plan = TargetPlan(
+                                platform=platform,
+                                desired=managed_desired,
+                                current=current,
+                                added=managed_desired - current,
+                                removed=current - managed_desired,
+                            )
                         homekit_logical_plan = plan
                         homekit_prune_candidates = self._homekit_prune_candidates(
                             plan.desired
@@ -1378,6 +1539,9 @@ class PlatformSyncManager:
                             removed=current - frozenset(temporary_desired),
                         )
                     if platform is TargetPlatform.GOOGLE:
+                        google_deferred_entities = google_deferred_state_entities(
+                            self.hass, plan.desired
+                        )
                         google_unrepresentable_entities = (
                             google_native_unrepresentable_entities(
                                 self.hass, plan.desired
@@ -1435,6 +1599,14 @@ class PlatformSyncManager:
                             google_current_unrepresentable
                         ),
                     )
+                    if platform is TargetPlatform.MATTER:
+                        split_updates = tuple(runtime[platform].get("entity_split_updates", ()))
+                        if split_updates:
+                            plans[platform] = TargetPlan(
+                                platform=plan.platform, desired=plan.desired,
+                                current=plan.current, added=plan.added, removed=plan.removed,
+                                metadata_updates=split_updates,
+                            )
 
                 if (
                     TargetPlatform.HOMEKIT in self.config.targets
@@ -1453,13 +1625,20 @@ class PlatformSyncManager:
                 effective_apply = bool(apply)
                 source_changed = source.fingerprint != self.state.source_fingerprint
                 google_plan = plans.get(TargetPlatform.GOOGLE)
+                # Previews replace state.plans without requesting a Google SYNC.
+                # Compare against the last successful apply, even after a preview.
+                google_signature = (
+                    _google_signature(self.hass, google_plan.desired, google_deferred_entities)
+                    if google_plan is not None and effective_apply else None
+                )
                 if (
                     effective_apply
                     and google_plan is not None
                     and not google_plan.changed
                     and (
                         source_changed
-                        or reason in {"startup_scan", "service_sync_now"}
+                        or self._google_refresh_pending
+                        or google_signature != self._applied_google_signature
                     )
                 ):
                     # A pre-existing exact YAML set can still serialize to a
@@ -1469,15 +1648,12 @@ class PlatformSyncManager:
                     # startup, source-change, or manual no-op as synchronized.
                     # Stable 300-second health audits retain the lightweight
                     # validator because their source fingerprint is unchanged.
-                    force_google_request = reason in {
-                        "startup_scan",
-                        "service_sync_now",
-                    }
                     request_already_sent = (
                         self._google_noop_request_sync_fingerprint
                         == source.fingerprint
+                        and self._google_noop_signature == google_signature
                     )
-                    if force_google_request or not request_already_sent:
+                    if self._google_refresh_pending or not request_already_sent:
                         error_stage = "google_noop_sync"
                         before_sync = await _google_native_sync_payload_snapshot(
                             self.hass, google_plan.desired
@@ -1490,6 +1666,8 @@ class PlatformSyncManager:
                             source.fingerprint
                         )
                         self._google_noop_request_sync_result = dict(request_sync)
+                        self._google_noop_signature = google_signature
+                        self._google_refresh_pending = False
                         reused_request = False
                     else:
                         before_sync = {}
@@ -1507,6 +1685,8 @@ class PlatformSyncManager:
                         **after_sync,
                         "request_sync_reused_for_source": reused_request,
                     }
+                matter_plan = plans.get(TargetPlatform.MATTER)
+                matter_changed = bool(matter_plan and matter_plan.changed)
                 had_changes = any(plan.changed for plan in plans.values())
                 if effective_apply and had_changes:
                     changed = [
@@ -1528,7 +1708,10 @@ class PlatformSyncManager:
                             self._active_attempted_targets.add(plan.platform)
                             if plan.platform is TargetPlatform.MATTER:
                                 transaction_restart_reserved = False
-                                if plan.removed:
+                                if (
+                                    plan.removed or plan.metadata_updates
+                                    or runtime[plan.platform].get("process_restart_for_updates")
+                                ):
                                     transaction_restart_reserved = (
                                         self._reserve_matter_transaction_restart()
                                     )
@@ -1585,6 +1768,11 @@ class PlatformSyncManager:
                                 runtime[platform] = await async_validate_target(
                                     self.hass, self.config, platform, plan.desired
                                 )
+                            if (
+                                platform is TargetPlatform.MATTER
+                                and runtime[platform].get("entity_split_match") is False
+                            ):
+                                raise RuntimeError("Matterbridge exact entity split readback mismatch")
                         # The Apple TV exclusion is provenance-derived rather
                         # than a user filter.  Recheck it while the reversible
                         # target transaction is still open so a concurrent
@@ -1675,12 +1863,22 @@ class PlatformSyncManager:
                         self._clear_matter_recovery_episode()
 
                 lifecycle_changed = False
+                blocked_accessories: set[str] = set()
                 homekit_requirements: list[ManualPairingRequirement] = []
                 if (
                     effective_apply
                     and TargetPlatform.HOMEKIT in self.config.targets
                     and homekit_logical_plan is not None
                 ):
+                    # Matter persistence/restart can outlast the debounce window.
+                    # A device may be back on the dashboard by the time a
+                    # previously confirmed removal would actually take place.
+                    if homekit_prune_ready or homekit_accessory_deferred:
+                        error_stage = "homekit_lifecycle"
+                        latest = await async_read_source(self.hass, self.config)
+                        if latest.fingerprint != source.fingerprint:
+                            self._clear_homekit_prune_confirmation()
+                            raise RuntimeError("HomeKit source changed before lifecycle operation")
                     if (
                         getattr(
                             self.config,
@@ -1784,7 +1982,10 @@ class PlatformSyncManager:
                             try:
                                 created_entry, _requirement = (
                                     await async_create_homekit_accessory(
-                                        self.hass, entity_id
+                                        self.hass, entity_id,
+                                        managed_entry_ids=tuple(
+                                            getattr(self.config, "homekit_managed_entry_ids", ())
+                                        ),
                                     )
                                 )
                             except HomeKitAccessoryCreateCancelled as cancellation:
@@ -1798,6 +1999,20 @@ class PlatformSyncManager:
                                         },
                                     )
                                 raise
+                            except HomeKitExposureConflictError:
+                                blocked_accessories.add(entity_id)
+                                state = self.hass.states.get(entity_id)
+                                name = state.attributes.get("friendly_name") if state else entity_id
+                                homekit_requirements.append(ManualPairingRequirement(
+                                    platform="HomeKit", entity_id=entity_id,
+                                    device_name=str(name or entity_id),
+                                    action=(
+                                        "既有 HomeKit 曝光範圍衝突，尚未建立新配件；請由擁有者確認並調整該 Bridge 的範圍。"
+                                        if self._is_zh_hant() else
+                                        "An existing HomeKit exposure conflicts with safe creation. The owner must review its scope before a new accessory can be created."
+                                    ),
+                                ))
+                                continue
                             except HomeKitAccessoryCreateError as error:
                                 if error.created_entry_id:
                                     self._update_homekit_tracking(
@@ -1813,7 +2028,7 @@ class PlatformSyncManager:
                             )
                             lifecycle_changed = True
 
-                    homekit_requirements = self._pairing_requirements(
+                    homekit_requirements += self._pairing_requirements(
                         homekit_logical_plan.desired
                     )
 
@@ -1824,9 +2039,10 @@ class PlatformSyncManager:
                         actual = await async_read_target(
                             self.hass, self.config, TargetPlatform.HOMEKIT
                         )
+                        expected_after = homekit_logical_plan.desired - blocked_accessories
                         if (
                             not self.state.homekit_restart_required
-                            and actual != homekit_logical_plan.desired
+                            and actual != expected_after
                         ):
                             raise RuntimeError(
                                 "HomeKit lifecycle readback mismatch"
@@ -1843,13 +2059,61 @@ class PlatformSyncManager:
                                     self.hass,
                                     self.config,
                                     TargetPlatform.HOMEKIT,
-                                    homekit_logical_plan.desired,
+                                    expected_after,
                                 )
                             )
                         plans[TargetPlatform.HOMEKIT] = (
                             homekit_logical_plan.with_current(actual)
                         )
+                hk_runtime = runtime.get(TargetPlatform.HOMEKIT, {})
+                if (
+                    effective_apply and hk_runtime.get("runtime_verified")
+                    and "missing_accessories" in hk_runtime
+                    and not self.state.homekit_restart_required
+                    and not homekit_prune_candidates
+                ):
+                    pending_media = [
+                        e for e in hk_runtime["missing_accessories"]
+                        if e.startswith("media_player.")
+                    ]
+                    if not pending_media:
+                        self._media_refresh_attempts.clear()
+                    elif await async_refresh_missing_media(
+                        self.hass, self.config, plans[TargetPlatform.HOMEKIT].current,
+                        self._media_refresh_attempts,
+                    ):
+                        runtime[TargetPlatform.HOMEKIT] = await async_validate_target(
+                            self.hass, self.config, TargetPlatform.HOMEKIT,
+                            plans[TargetPlatform.HOMEKIT].current,
+                        )
+                        runtime[TargetPlatform.HOMEKIT]["media_bridge_refreshed"] = True
                 matter_requirements: list[ManualPairingRequirement] = []
+                if (
+                    TargetPlatform.HOMEKIT in self.config.targets
+                    and homekit_external_entities(
+                        self.hass, self.config,
+                        homekit_logical_plan.desired | homekit_external,
+                    ) != homekit_external
+                ):
+                    raise RuntimeError("HomeKit external exposure changed during synchronization")
+                if effective_apply and _background and matter_plan is not None:
+                    error_stage = "matter_endpoint_readback"
+                    runtime[TargetPlatform.MATTER] = await self._rediscover_recovered_matter(
+                        runtime[TargetPlatform.MATTER], matter_plan.desired,
+                        refreshed=matter_changed,
+                    )
+                matter_runtime = runtime.get(TargetPlatform.MATTER, {})
+                pending_endpoints = set(matter_runtime.get("pending_endpoint_entities", ()))
+                if matter_runtime.get("exact_split_supported") is False and pending_endpoints:
+                    matter_requirements.append(ManualPairingRequirement(
+                        platform="Matter", entity_id="matterbridge-hass",
+                        device_name="Matterbridge",
+                        action=(
+                            "目前版本無法依實體清單分拆裝置，請確認相容版本及實際端點。"
+                            if self._is_zh_hant() else
+                            "This version cannot split by entity ID. Check plugin compatibility and actual endpoints."
+                        ),
+                    ))
                 for entity_id in sorted(matter_pairing_entities):
                     state = self.hass.states.get(entity_id)
                     name = (
@@ -1863,7 +2127,10 @@ class PlatformSyncManager:
                             entity_id=entity_id,
                             device_name=str(name or entity_id),
                             action=(
-                                "到 Matterbridge 的 Devices 頁確認；若尚未配對，再掃描該裝置的 QR code。"
+                                ("尚未讀到獨立節點，請先檢查 Matterbridge 的裝置清單。"
+                                 if self._is_zh_hant() else "No separate endpoint verified yet. Check Matterbridge Devices.")
+                                if entity_id in pending_endpoints else
+                                "獨立節點已載入，請到 Matterbridge 的 Devices 頁確認，若尚未配對再掃描該裝置的 QR code。"
                                 if self._is_zh_hant()
                                 else "Check the Matterbridge Devices panel; if it is not already paired, scan that device's QR code."
                             ),
@@ -1918,15 +2185,15 @@ class PlatformSyncManager:
                             device_name=str(name or entity_id),
                             action=(
                                 (
-                                    "Matter 沒有原生攝影機裝置類型；已保留同裝置可支援端點的探索，但 Matter 控制器不會顯示攝影機畫面。"
+                                    "目前的 Matterbridge 外掛未提供攝影機畫面，已保留同裝置其他可支援端點的探索。"
                                     if domain == "camera"
-                                    else "Matter 沒有對應的原生保全系統裝置類型；已保留同裝置可支援端點的探索。"
+                                    else "目前的 Matterbridge 外掛未提供保全系統端點，已保留同裝置其他可支援端點的探索。"
                                 )
                                 if self._is_zh_hant()
                                 else (
-                                    "Matter has no native camera device type. Discovery remains enabled for supported endpoints on the same device, but a Matter controller cannot show the camera feed."
+                                    "The configured Matterbridge plugin does not provide a camera feed. Discovery remains enabled for supported endpoints on the same device."
                                     if domain == "camera"
-                                    else "Matter has no corresponding native alarm-system device type. Discovery remains enabled for supported endpoints on the same device."
+                                    else "The configured Matterbridge plugin does not provide an alarm panel endpoint. Discovery remains enabled for supported endpoints on the same device."
                                 )
                             ),
                         )
@@ -1950,6 +2217,7 @@ class PlatformSyncManager:
                     record = plan.as_dict()
                     record["runtime"] = runtime[platform]
                     if platform is TargetPlatform.HOMEKIT:
+                        record["externally_managed"] = sorted(homekit_external)
                         record["deferred_accessory_mode"] = sorted(
                             homekit_accessory_deferred
                         )
@@ -1961,6 +2229,7 @@ class PlatformSyncManager:
                         )
                         record["controller_readback_verified"] = False
                     elif platform is TargetPlatform.GOOGLE:
+                        record["deferred_missing_state"] = sorted(google_deferred_entities)
                         record["not_exposed_platform_unsupported"] = sorted(
                             google_unrepresentable_entities
                         )
@@ -1977,6 +2246,12 @@ class PlatformSyncManager:
                 # could hide a source change from the 15-second audit.
                 if effective_apply:
                     self.state.source_fingerprint = source.fingerprint
+                    if google_plan is not None:
+                        self._applied_google_signature = google_signature
+                        self._google_refresh_pending = False
+                        if google_plan.changed:
+                            self._google_noop_request_sync_fingerprint = None
+                            self._google_noop_signature = None
                 self.state.last_run = datetime.now(timezone.utc).isoformat()
                 if effective_apply and self.state.homekit_restart_required:
                     self.state.status = "homekit_restart_required"
@@ -1988,6 +2263,8 @@ class PlatformSyncManager:
                     self.state.status = "pending_confirmation"
                 elif effective_apply and self.state.manual_pairing:
                     self.state.status = "synced_manual_pairing_required"
+                elif effective_apply and google_deferred_entities:
+                    self.state.status = "synced_pending_entities"
                 else:
                     self.state.status = "synced" if effective_apply else "preview"
                 if effective_apply:

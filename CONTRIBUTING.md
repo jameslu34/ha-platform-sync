@@ -29,6 +29,14 @@ user-visible string should update both languages when possible.
    ```bash
    python tests/simulate_acceptance.py
    python tests/simulate_adapter_acceptance.py
+   python tests/test_durable_sync.py
+   python tests/test_event_reliability.py
+   python tests/test_automatic_exposure.py
+   python tests/test_homekit_lifecycle.py
+   python tests/test_homekit_pairing.py
+   python tests/test_notifications.py
+   python tests/test_models.py
+   python tests/test_sources.py
    python tests/simulate_config_flow_acceptance.py
    python tests/validate_translations.py
    python -m compileall custom_components/platform_sync tests

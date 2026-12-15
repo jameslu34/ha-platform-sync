@@ -7,7 +7,59 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-15
+
 ### Fixed
+
+- Keep a fixed event deadline under load. Replay changes received during a
+  scan, including startup. Audit the selected view even for same-ID edits.
+- Preserve mandatory Google refreshes through backoff and retry. Recheck
+  discovery metadata without resending the same list on ordinary reconnects.
+- Exclude explicitly disabled and unloaded HomeKit entries from the final
+  duplicate check while retaining the active accessory safeguards.
+- Limit rediscovery restarts for unresolved Matter endpoints and skip known
+  incompatible 1.6.1 split labels and problem sensors.
+- Use Matterbridge's `/api/save-plugin-config` method for updates and rollback.
+- Keep a restored, unavailable thermostat with no temperature unit pending
+  in Google's YAML until its capabilities return. Verify all other devices.
+- Recheck actual missing Matter endpoints as restored entities come online.
+  Batch rediscovery behind a backup, a generation check and a cooldown.
+- Recheck source before dedicated HomeKit lifecycle changes. Leave opted-out
+  shared bridges untouched. Validate active exact reservations independently.
+- Report actual HomeKit accessory coverage. A supported media player missing
+  from a running managed bridge gets one bounded refresh per absence.
+- Keep the Matterbridge restart request socket open until response, disconnect
+  or deadline. Verify process generation and device registration separately.
+- On matterbridge-hass 1.6.1 use guarded, backed-up process restarts for
+  reconnects and additive updates to avoid a listener conflict on plugin reload.
+- Verify both legacy and current Matterbridge endpoint field names, including
+  the 3.11.7 plugin, number, serialNumber and uniqueId fields.
+- Match Matter endpoint serials against entity registry identities. Distinguish
+  missing server nodes from loaded nodes needing a pairing check, and avoid
+  restart loops on plugins that no longer support exact split lists.
+
+- Compare missing Google sensor states with the last successfully applied
+  generation. Running a preview between a state change and the health audit
+  no longer suppresses the required Request Sync.
+
+- Map selected device-bound entities into Matterbridge `splitEntities` while
+  retaining the exact entity-only whiteList. Detect mapping drift during health
+  audits, verify both saved lists, and reject splits outside the selected set.
+- Use a backed-up process restart with generation readback for changed Matter
+  split mappings so plugin reloads cannot leave only newly added endpoints.
+- Keep pre-existing HomeKit exposure conflicts pending for owner review while
+  healthy targets continue synchronizing. Never rewrite or delete unowned
+  entries to bypass a conflict; incomplete accessory creation still fails.
+- Defer missing sensor/binary-sensor States without deleting their selected
+  exposure or blocking healthy devices on all targets. Report pending counts
+  separately from platform incompatibility. Controls still fail closed.
+- Verify existing HomeKit exposures outside lifecycle ownership separately,
+  avoiding duplicate accessory creation without adopting or rewriting them.
+- Use registry query helpers for Apple TV provenance instead of deprecated
+  direct registry mapping access, retaining legacy compatibility where needed.
+- Reconcile selected entity discovery and capability changes; request Google
+  SYNC again when a pending entity returns, including missed-event recovery
+  through the periodic health audit. Ignore ordinary state-value telemetry.
 
 - Route every user-visible Platform Sync runtime notice exclusively through
   Home Assistant's native persistent-notification component. No mobile notify
@@ -242,7 +294,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
 - HACS-compatible repository structure, public documentation, and automated
   validation.
 
-[Unreleased]: https://github.com/jameslu34/ha-platform-sync/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/jameslu34/ha-platform-sync/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/jameslu34/ha-platform-sync/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/jameslu34/ha-platform-sync/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/jameslu34/ha-platform-sync/compare/v0.6.5...v0.7.0
 [0.6.5]: https://github.com/jameslu34/ha-platform-sync/compare/v0.6.4...v0.6.5

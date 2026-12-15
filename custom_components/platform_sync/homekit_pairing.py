@@ -21,6 +21,10 @@ class HomeKitAccessoryCreateError(RuntimeError):
         super().__init__(message)
 
 
+class HomeKitExposureConflictError(HomeKitAccessoryCreateError):
+    """A pre-existing exposure requires an owner decision before creation."""
+
+
 class HomeKitAccessoryCreateCancelled(asyncio.CancelledError):
     """Accessory creation was cancelled after its config flow was settled.
 
@@ -55,6 +59,16 @@ class ManualPairingRequirement:
         if self.entry_id:
             result["entry_id"] = self.entry_id
         return result
+
+
+def inactive_entry(entry: Any) -> bool:
+    """Do not count explicitly disabled, unloaded entries as active exposure."""
+    state = getattr(entry, "state", None)
+    return (
+        getattr(entry, "disabled_by", None) is not None
+        and getattr(state, "value", state) == "not_loaded"
+        and getattr(entry, "runtime_data", None) is None
+    )
 
 
 def _homekit_entry_exact_entities(entry: Any) -> frozenset[str] | None:
@@ -209,7 +223,7 @@ def _settled_task_result(task: asyncio.Task[Any]) -> Any:
 
 
 async def async_create_homekit_accessory(
-    hass: Any, entity_id: str
+    hass: Any, entity_id: str, *, managed_entry_ids: tuple[str, ...] = ()
 ) -> tuple[Any, ManualPairingRequirement]:
     """Create and verify one native accessory-mode Config Entry.
 
@@ -242,15 +256,28 @@ async def async_create_homekit_accessory(
         for entry in existing_entries
         if isinstance(getattr(entry, "entry_id", None), str)
     )
+    def outside_scope(entry: Any) -> bool:
+        # Opted-out shared bridges must not veto a dedicated native accessory.
+        # Still check exact active reservations and every newly appearing entry.
+        return inactive_entry(entry) or (
+            bool(managed_entry_ids)
+            and entry.entry_id in before_entry_ids
+            and entry.entry_id not in managed_entry_ids
+            and _homekit_entry_mode(entry) == "bridge"
+            and _homekit_entry_exact_entities(entry) is None
+        )
+
     for existing in existing_entries:
+        if outside_scope(existing):
+            continue
         exact_entities = _homekit_entry_exact_entities(existing)
         if exact_entities is None:
-            raise HomeKitAccessoryCreateError(
+            raise HomeKitExposureConflictError(
                 "An unmanaged HomeKit entry has a broad or non-exact filter; "
                 "select or narrow it before creating another accessory"
             )
         if entity_id in exact_entities:
-            raise HomeKitAccessoryCreateError(
+            raise HomeKitExposureConflictError(
                 "An unmanaged HomeKit entry already exposes this entity; "
                 "select it explicitly before lifecycle management"
             )
@@ -330,6 +357,7 @@ async def async_create_homekit_accessory(
     if any(
         _homekit_entry_exact_entities(candidate) is None
         for candidate in post_create_entries
+        if not outside_scope(candidate)
     ):
         raise HomeKitAccessoryCreateError(
             "A concurrent broad HomeKit entry prevents duplicate-exposure validation",
@@ -338,7 +366,7 @@ async def async_create_homekit_accessory(
     exposing_entries = [
         candidate
         for candidate in post_create_entries
-        if entity_id in homekit_entry_entities(candidate)
+        if not outside_scope(candidate) and entity_id in homekit_entry_entities(candidate)
     ]
     if len(exposing_entries) != 1 or exposing_entries[0].entry_id != entry_id:
         raise HomeKitAccessoryCreateError(

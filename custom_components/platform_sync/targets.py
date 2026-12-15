@@ -20,6 +20,7 @@ from homeassistant.util import yaml as yaml_util
 
 from .config import SyncConfig
 from .const import TargetPlatform
+from .homekit_pairing import inactive_entry
 from .models import TargetPlan, normalize_entities
 
 
@@ -60,7 +61,6 @@ MATTER_EMPTY_LIST_FILTER_KEYS = (
     "blackList",
     "entityWhiteList",
     "entityBlackList",
-    "splitEntities",
 )
 MATTER_EMPTY_MAPPING_FILTER_KEYS = ("deviceEntityBlackList",)
 ENTITY_ID_PATTERN = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
@@ -243,6 +243,32 @@ def _homekit_filter(entry: Any) -> dict[str, Any]:
 def _homekit_entities(entry: Any) -> frozenset[str]:
     """Read HomeKit's current nested include-entity list."""
     return normalize_entities(_homekit_filter(entry).get("include_entities", []))
+
+
+def homekit_external_entities(
+    hass: HomeAssistant, config: SyncConfig, desired: frozenset[str]
+) -> frozenset[str]:
+    """Observe existing external exposure without adopting or rewriting it."""
+    managed = set(config.homekit_managed_entry_ids)
+    external: set[str] = set()
+    for entry in hass.config_entries.async_entries("homekit"):
+        if entry.entry_id in managed or inactive_entry(entry):
+            continue
+        selected = desired & _homekit_entities(entry)
+        if not selected:
+            continue
+        if selected & external:
+            raise RuntimeError("HomeKit duplicate external exposure detected")
+        if _state_value(entry) != "loaded" or _homekit_runtime_running(entry) is not True:
+            raise HomeKitRuntimeUnavailableError(
+                "An existing external HomeKit exposure is not verifiably running"
+            )
+        # Check the complete filter, rather than treating an include hint as
+        # proof when competing broad/exclude filters are present.
+        if not selected <= _strict_homekit_target_entities(entry):
+            raise RuntimeError("HomeKit external exposure filter mismatch")
+        external.update(selected)
+    return frozenset(external)
 
 
 def _strict_homekit_source_filter(entry: Any) -> dict[str, Any]:
@@ -653,6 +679,9 @@ async def _google_native_snapshot(
         "native_unsupported_devices": len(native_unsupported),
         "native_security_devices": len(native_security),
         "native_security_types": security_types,
+        "deferred_missing_state_devices": len(
+            google_deferred_state_entities(hass, expected)
+        ),
     }
 
 
@@ -665,6 +694,8 @@ def _google_native_support_sets(
     installed Home Assistant Google integration independently reports that it
     has no native traits.  This prevents an arbitrary omission from the SYNC
     serializer from being mistaken for a platform compatibility limitation.
+    Missing observation States are deferred separately, retaining their
+    configuration without blocking healthy devices on every platform.
     """
     try:
         from homeassistant.components.google_assistant.helpers import GoogleEntity
@@ -676,7 +707,10 @@ def _google_native_support_sets(
     supported: set[str] = set()
     unsupported: set[str] = set()
     missing_states: set[str] = set()
+    deferred = google_deferred_state_entities(hass, expected)
     for entity_id in sorted(expected):
+        if entity_id in deferred:
+            continue
         state = hass.states.get(entity_id)
         if state is None:
             missing_states.add(entity_id)
@@ -698,6 +732,34 @@ def _google_native_support_sets(
             f"(count={len(missing_states)})"
         )
     return frozenset(supported), frozenset(unsupported)
+
+
+def google_deferred_state_entities(
+    hass: HomeAssistant, expected: frozenset[str]
+) -> frozenset[str]:
+    """Retain observations without State and incomplete restored thermostats.
+
+    HA's TemperatureSettingTrait cannot serialize a restored, unavailable
+    thermostat without temperature_unit. Keep its YAML, retry on recovery
+    and require the exact remaining set for every user. Controls without a
+    State and any unexpected serializer omissions still fail closed.
+    """
+    pending = set()
+    for entity_id in expected:
+        domain = entity_id.split(".", 1)[0]
+        if domain in GOOGLE_NATIVE_OMISSION_DOMAINS:
+            if hass.states.get(entity_id) is None:
+                pending.add(entity_id)
+        elif domain == "climate":
+            state = hass.states.get(entity_id)
+            if (
+                state is not None
+                and state.state == "unavailable"
+                and state.attributes.get("restored") is True
+                and "temperature_unit" not in state.attributes
+            ):
+                pending.add(entity_id)
+    return frozenset(pending)
 
 
 def google_native_unrepresentable_entities(
@@ -881,6 +943,9 @@ async def _google_native_sync_payload_snapshot(
         "native_security_devices": len(native_security),
         "native_supported_payload_exact": True,
         "native_sync_payload_match": True,
+        "deferred_missing_state_devices": len(
+            google_deferred_state_entities(hass, expected)
+        ),
     }
 
 
@@ -1018,6 +1083,17 @@ async def _matter_fire_and_forget(
                     # the write. Retrying could execute the restart twice.
                     sent = True
                     await ws.send_json(request)
+                    # Closing immediately can discard the restart frame.
+                    # Keep the socket alive until the server closes, replies
+                    # or reaches the bounded timeout. Never resend. Only the
+                    # generation and endpoint checks below can prove success.
+                    while True:
+                        message = await ws.receive()
+                        if message.type is not aiohttp.WSMsgType.TEXT:
+                            break
+                        response = json.loads(message.data)
+                        if isinstance(response, Mapping) and response.get("id") == request["id"]:
+                            break
     except TimeoutError as error:
         # A process restart normally closes the management socket. Once a send
         # has been attempted on an established websocket, its outcome is
@@ -1125,7 +1201,14 @@ def _strict_matter_allowlist(plugin_config: Mapping[str, Any]) -> frozenset[str]
 
 
 def _require_empty_matter_filters(plugin_config: Mapping[str, Any]) -> None:
-    """Reject every filter that can broaden, narrow, or reshape the allowlist."""
+    """Keep exact entity selection; splits may only reference that allowlist."""
+    split = _strict_entity_ids(
+        plugin_config.get("splitEntities", []),
+        context="Matterbridge splitEntities",
+        allow_empty=True,
+    )
+    if not split <= _strict_matter_allowlist(plugin_config):
+        raise RuntimeError("Matterbridge splitEntities exceeds the exact allowlist")
     for key in MATTER_EMPTY_STRING_FILTER_KEYS:
         if key in plugin_config and plugin_config[key] != "":
             raise RuntimeError("Matterbridge has a competing string filter")
@@ -1139,6 +1222,111 @@ def _require_empty_matter_filters(plugin_config: Mapping[str, Any]) -> None:
             not isinstance(plugin_config[key], Mapping) or plugin_config[key]
         ):
             raise RuntimeError("Matterbridge has a competing mapping filter")
+
+
+def matter_device_bound_entities(
+    hass: HomeAssistant, desired: frozenset[str]
+) -> frozenset[str]:
+    """Select registered device entities as independent Matter endpoints.
+
+    matterbridge-hass validates device IDs before their children. An entity-only
+    whiteList cannot pass that device gate; splitEntities passes the same exact
+    entity IDs through the plugin's separate entity scanner instead.
+    """
+    from homeassistant.helpers import entity_registry as er
+
+    registry = er.async_get(hass)
+    lookup = getattr(registry, "async_get", None) or registry.entities.get
+    return frozenset(
+        entity_id for entity_id in desired
+        if (entry := lookup(entity_id)) is not None
+        and entry.device_id
+        and not entry.disabled_by
+    )
+
+
+def _matter_split_blocked(
+    hass: HomeAssistant, snapshot: MatterRuntimeSnapshot, entity_id: str, entry: Any
+) -> bool:
+    """Avoid restarting 1.6.1 for an incompatible, still missing split node."""
+    config = snapshot.plugin_config
+    if not _matter_requires_process_restart(snapshot.plugin) or entity_id not in config.get(
+        "splitEntities", ()
+    ):
+        return False
+    state = getattr(hass, "states", {}).get(entity_id)
+    if state is None or state.attributes.get("restored"):
+        return False
+    attrs = state.attributes
+    if entity_id.startswith("binary_sensor.") and attrs.get("device_class") == "problem":
+        return True
+    strategy = config.get("splitNameStrategy")
+    if strategy not in {"Friendly name", "Entity name"}:
+        return False
+    names = (getattr(entry, "name", None), getattr(entry, "original_name", None))
+    friendly = attrs.get("friendly_name")
+    choices = (friendly, *names) if strategy == "Friendly name" else (*names, friendly)
+    name = next((value for value in choices if value is not None), None)
+    if not isinstance(name, str) or not name:
+        return False
+    suffix = config.get("namePostfix")
+    if isinstance(suffix, str) and 0 < len(suffix.encode("utf-16-le")) <= 6:
+        name += " " + suffix
+    # The plugin slices 32 JavaScript code units before validating the byte limit.
+    label = name.encode("utf-16-le")[:64].decode("utf-16-le", errors="replace")
+    return len(label.encode("utf-8")) > 32
+
+
+def _matter_endpoint_audit(
+    hass: HomeAssistant, snapshot: MatterRuntimeSnapshot, expected: frozenset[str]
+) -> dict[str, Any]:
+    """Match selected entity registry IDs to reported endpoints, never by name."""
+    from homeassistant.helpers import entity_registry as er
+
+    registry = er.async_get(hass)
+    lookup = getattr(registry, "async_get", None) or registry.entities.get
+    postfix = snapshot.plugin_config.get("postfix", "")
+    if not isinstance(postfix, str) or len(postfix) > 3:
+        postfix = ""
+    reported = [row.get("serialNumber", row.get("serial")) for row in snapshot.devices]
+    serials = set(reported)
+    matched: set[str] = set()
+    known: set[str] = set()
+    for entity_id in sorted(expected):
+        uid = getattr(lookup(entity_id), "id", None)
+        if not isinstance(uid, str) or not uid:
+            continue
+        serial = uid[:32 - len(postfix)] + postfix
+        if serial in known or reported.count(serial) > 1:
+            raise RuntimeError("Matterbridge endpoint identity is ambiguous")
+        known.add(serial)
+        if serial in serials:
+            matched.add(entity_id)
+    blocked = sorted(
+        entity_id for entity_id in expected - matched
+        if _matter_split_blocked(hass, snapshot, entity_id, lookup(entity_id))
+    )
+    return {
+        "rediscovery_blocked_entities": blocked,
+        "rediscovery_blocked_count": len(blocked),
+        "matched_entity_endpoints": len(matched),
+        "unmatched_endpoints": len(serials - known),
+        "pending_endpoint_count": len(expected - matched),
+        "pending_endpoint_entities": sorted(expected - matched),
+    }
+
+
+def _supports_matter_splits(plugin: Mapping[str, Any]) -> bool:
+    """1.7 removed splitEntities. Do not loop through ineffective restarts."""
+    version = re.match(r"^v?(\d+)\.(\d+)", str(plugin.get("version", "")))
+    if version:
+        return (int(version[1]), int(version[2])) < (1, 7)
+    return "splitEntities" in _matter_plugin_config(plugin)
+
+
+def _matter_requires_process_restart(plugin: Mapping[str, Any]) -> bool:
+    """Avoid in-process reloads that leave the 1.6.1 listener bound."""
+    return str(plugin.get("version", "")).removeprefix("v") == "1.6.1"
 
 
 def _matter_runtime_ready(
@@ -1171,13 +1359,20 @@ def _matter_loaded_device_count(
         not isinstance(device, Mapping) for device in devices
     ):
         return None
-    if any(device.get("pluginName") != MATTER_PLUGIN for device in devices):
-        return None
+    legacy = ("pluginName", "endpoint", "serial")
+    current = ("plugin", "number", "serialNumber")
     identities: set[tuple[Any, Any, Any]] = set()
     for device in devices:
-        endpoint = device.get("endpoint")
+        # 3.11.7 serializes endpoints using Matter model field names.
+        # Accept only one complete shape, never a mixed identity.
+        modern = any(key in device for key in current)
+        if modern and any(key in device for key in legacy):
+            return None
+        fields = current if modern else legacy
+        owner, endpoint, serial = (device.get(key) for key in fields)
+        if owner != MATTER_PLUGIN:
+            return None
         unique_id = device.get("uniqueId")
-        serial = device.get("serial")
         if (
             isinstance(endpoint, bool)
             or not isinstance(endpoint, int)
@@ -1444,13 +1639,51 @@ async def _wait_matter_runtime(
     raise RuntimeError("Matterbridge runtime did not converge to the expected allowlist")
 
 
+async def async_rediscover_matter(
+    hass: HomeAssistant,
+    config: SyncConfig,
+    expected: frozenset[str],
+    candidates: frozenset[str],
+    before_restart: Callable[[], bool],
+) -> None:
+    """Repeat 1.6.1 discovery without writing any filters or resetting a fabric."""
+    snapshot = await _read_matter_runtime_snapshot(config)
+    generation = _matter_process_generation(snapshot.settings)
+    for pass_number in range(2):
+        if (
+            not _matter_requires_process_restart(snapshot.plugin)
+            or not _matter_process_restart_preflight(snapshot, expected)
+            or _matter_runtime_issue(snapshot, expected) is not None
+            or _matter_process_generation(snapshot.settings) != generation
+            or frozenset(snapshot.plugin_config.get("splitEntities", ()))
+            != matter_device_bound_entities(hass, expected)
+        ):
+            raise RuntimeError("Matterbridge changed before endpoint rediscovery")
+        audit = _matter_endpoint_audit(hass, snapshot, expected)
+        missing = set(audit["pending_endpoint_entities"]) - set(audit["rediscovery_blocked_entities"])
+        if not any(
+            (state := hass.states.get(entity_id)) is not None
+            and state.state not in {"unavailable", "unknown"}
+            and not state.attributes.get("restored")
+            for entity_id in candidates & missing & expected
+        ):
+            return
+        if pass_number == 0:
+            await _matter_create_backup_ready(config)
+            snapshot = await _read_matter_runtime_snapshot(config)
+    if not before_restart():
+        raise RuntimeError("Matterbridge endpoint rediscovery blocked before restart")
+    await _matter_fire_and_forget(config, "restart", {})
+    await _wait_matter_runtime(config, expected, after_generation=generation)
+
+
 async def async_recover_matter_runtime(
     config: SyncConfig,
     expected: frozenset[str],
     *,
     before_matter_process_restart: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """Back up, restart the plugin, then use one guarded process fallback."""
+    """Back up before a guarded process recovery or compatible plugin reload."""
     snapshot = await _read_matter_runtime_snapshot(config)
     reason = _matter_runtime_issue(snapshot, expected)
     if reason is None:
@@ -1458,6 +1691,23 @@ async def async_recover_matter_runtime(
     if not _matter_recovery_eligible(snapshot, expected):
         raise MatterbridgeRuntimeError(reason, expected, recoverable=False)
     await _matter_create_backup_ready(config)
+    if _matter_requires_process_restart(snapshot.plugin):
+        generation = _matter_process_generation(snapshot.settings)
+        fresh = await _read_matter_runtime_snapshot(config)
+        if (
+            not _matter_process_restart_preflight(fresh, expected)
+            or _matter_process_generation(fresh.settings) != generation
+            or not _matter_requires_process_restart(fresh.plugin)
+        ):
+            raise RuntimeError("Matterbridge changed during recovery backup")
+        if _matter_runtime_issue(fresh, expected) is None:
+            return _matter_runtime_payload(fresh, expected)
+        if not _matter_recovery_eligible(fresh, expected) or (
+            before_matter_process_restart is None or not before_matter_process_restart()
+        ):
+            raise RuntimeError("Matterbridge process recovery blocked before restart")
+        await _matter_fire_and_forget(config, "restart", {})
+        return await _wait_matter_runtime(config, expected, after_generation=generation)
     await _matter_request(config, "restartplugin", {"pluginName": MATTER_PLUGIN})
     try:
         return await _wait_matter_runtime(config, expected)
@@ -1553,6 +1803,61 @@ async def async_read_platform_source(
     )
 
 
+def _homekit_runtime_entities(entry: Any) -> frozenset[str] | None:
+    """Read actual accessories, independently of the include filter."""
+    hk = getattr(getattr(entry, "runtime_data", None), "homekit", None)
+    if _homekit_mode(entry) == "accessory":
+        item = getattr(getattr(hk, "driver", None), "accessory", None)
+        values = [item] if item is not None else None
+    else:
+        accessories = getattr(getattr(hk, "bridge", None), "accessories", None)
+        values = accessories.values() if isinstance(accessories, Mapping) else None
+    if values is None:
+        return None
+    return frozenset(
+        entity_id for item in values
+        if isinstance(entity_id := getattr(item, "entity_id", None), str)
+    )
+
+
+async def async_refresh_missing_media(
+    hass: HomeAssistant, config: SyncConfig, expected: frozenset[str],
+    attempted: set[tuple[str, str]],
+) -> bool:
+    """Recover a late-discovered player once per absence without resetting pairing."""
+    entries = _managed_homekit_entries(hass, config)
+    _homekit_layout_for_config(entries, config)
+    if frozenset().union(*(_strict_homekit_target_entities(e) for e in entries)) != expected:
+        raise RuntimeError("HomeKit layout changed before media refresh")
+    from homeassistant.components.homekit.util import get_media_player_features
+
+    pending = set()
+    refresh = []
+    for entry in entries:
+        actual = _homekit_runtime_entities(entry)
+        if actual is None or _homekit_mode(entry) != "bridge":
+            continue
+        for entity_id in _strict_homekit_target_entities(entry) - actual:
+            if not entity_id.startswith("media_player."):
+                continue
+            state = hass.states.get(entity_id)
+            if state is None or not get_media_player_features(state):
+                continue
+            key = (entry.entry_id, entity_id)
+            pending.add(key)
+            if key not in attempted and entry not in refresh:
+                refresh.append(entry)
+    attempted.intersection_update(pending)
+    if not refresh:
+        return False
+    attempted.update(pending)
+    await _reload_homekit_entries(
+        hass, refresh, {entry.entry_id: entry.runtime_data for entry in refresh},
+        force_reload=True,
+    )
+    return True
+
+
 async def async_validate_target(
     hass: HomeAssistant,
     config: SyncConfig,
@@ -1631,6 +1936,9 @@ async def async_validate_target(
             **native_snapshot,
             "configured_sync_devices": len(expected),
             "native_unrepresentable_devices": len(detected_unrepresentable),
+            "deferred_missing_state_devices": len(
+                google_deferred_state_entities(hass, expected)
+            ),
         }
 
     if platform is TargetPlatform.HOMEKIT:
@@ -1658,6 +1966,9 @@ async def async_validate_target(
         loaded = 0
         runtime_verified = 0
         runtime_pending_prune = 0
+        published: set[str] = set()
+        unreadable: set[str] = set()
+        missing: set[str] = set()
         for entry in entries:
             if _state_value(entry) != "loaded":
                 raise RuntimeError("A managed HomeKit config entry is not loaded")
@@ -1672,6 +1983,12 @@ async def async_validate_target(
                 runtime_verified += 1
             loaded += 1
             values = set(_strict_homekit_target_entities(entry))
+            actual_accessories = _homekit_runtime_entities(entry)
+            if actual_accessories is None:
+                unreadable.update(values)
+            else:
+                missing.update(values - actual_accessories)
+                published.update(values & actual_accessories)
             duplicates.update(seen & values)
             seen.update(values)
         if duplicates:
@@ -1686,6 +2003,11 @@ async def async_validate_target(
             "runtime_verified": runtime_pending_prune == 0,
             "runtime_verified_entries": runtime_verified,
             "runtime_pending_prune_entries": runtime_pending_prune,
+            "published_accessories": len(published),
+            "unreadable_accessories": len(unreadable),
+            "missing_accessory_count": len(missing),
+            "missing_accessories": sorted(missing),
+            "published_media_players": sorted(e for e in published if e.startswith("media_player.")),
         }
 
     snapshot = await _read_matter_runtime_snapshot(config)
@@ -1698,7 +2020,18 @@ async def async_validate_target(
             expected,
             recoverable=_matter_recovery_eligible(snapshot, expected),
         )
-    return _matter_runtime_payload(snapshot, expected)
+    split = frozenset(snapshot.plugin_config.get("splitEntities", ()))
+    expected_split = matter_device_bound_entities(hass, expected)
+    supports_splits = _supports_matter_splits(snapshot.plugin)
+    return {
+        **_matter_runtime_payload(snapshot, expected),
+        **_matter_endpoint_audit(hass, snapshot, expected),
+        "exact_split_supported": supports_splits,
+        "process_restart_for_updates": _matter_requires_process_restart(snapshot.plugin),
+        "entity_split_match": split == expected_split if supports_splits else None,
+        "entity_split_count": len(split),
+        "entity_split_updates": sorted(split ^ expected_split) if supports_splits else [],
+    }
 
 
 async def async_prepare_target(
@@ -2107,10 +2440,13 @@ async def _persist_matter_config(
     _require_empty_matter_filters(plugin_config)
     await _matter_request(
         config,
-        "savepluginconfig",
+        "save-plugin-config",
         {"pluginName": MATTER_PLUGIN, "formData": deepcopy(dict(plugin_config))},
     )
-    await _wait_matter_config_persisted(config, expected)
+    await _wait_matter_config_persisted(
+        config, expected,
+        expected_split=frozenset(plugin_config.get("splitEntities", ())),
+    )
     return expected
 
 
@@ -2118,6 +2454,8 @@ async def _wait_matter_config_persisted(
     config: SyncConfig,
     expected: frozenset[str],
     timeout: float = MATTER_CONFIG_PERSIST_TIMEOUT,
+    *,
+    expected_split: frozenset[str] | None = None,
 ) -> None:
     """Wait until Matterbridge reports the newly saved exact filter config."""
     last_error: Exception | None = None
@@ -2131,7 +2469,10 @@ async def _wait_matter_config_persisted(
                     )
                     configured = _strict_matter_allowlist(plugin_config)
                     _require_empty_matter_filters(plugin_config)
-                    if configured == expected:
+                    if configured == expected and (
+                        expected_split is None
+                        or frozenset(plugin_config.get("splitEntities", ())) == expected_split
+                    ):
                         return
                 except Exception as error:
                     last_error = error
@@ -2147,6 +2488,7 @@ async def _apply_matter(
     desired: frozenset[str],
     *,
     removed: frozenset[str] = frozenset(),
+    split_entities: frozenset[str] = frozenset(),
     before_matter_process_restart: Callable[[], bool] | None = None,
 ) -> bool:
     if not desired:
@@ -2165,9 +2507,23 @@ async def _apply_matter(
         # persistence window against an unrelated process restart.
         _matter_process_generation(snapshot.settings)
         plugin_config = deepcopy(dict(snapshot.plugin_config))
+        plugin = snapshot.plugin
     else:
         plugins = await _matter_request(config, "plugins")
-        plugin_config = _matter_plugin_config(_find_matter_plugin(plugins))
+        plugin = _find_matter_plugin(plugins)
+        plugin_config = _matter_plugin_config(plugin)
+    supports_splits = _supports_matter_splits(plugin)
+    if not supports_splits:
+        split_entities = frozenset()
+        plugin_config.pop("splitEntities", None)
+    split_changed = frozenset(plugin_config.get("splitEntities", ())) != split_entities
+    restart_process = bool(removed or split_changed or _matter_requires_process_restart(plugin))
+    if restart_process and not removed:
+        snapshot = await _read_matter_runtime_snapshot(config)
+        if snapshot.allowlist - desired:
+            raise RuntimeError("Matterbridge selection changed before an additive update")
+        _matter_process_generation(snapshot.settings)
+        plugin_config = deepcopy(dict(snapshot.plugin_config))
     plugin_config["whiteList"] = sorted(desired)
     plugin_config["filterByArea"] = ""
     plugin_config["filterByLabel"] = ""
@@ -2176,10 +2532,13 @@ async def _apply_matter(
     plugin_config["entityWhiteList"] = []
     plugin_config["entityBlackList"] = []
     plugin_config["deviceEntityBlackList"] = {}
-    plugin_config["splitEntities"] = []
+    if not split_entities <= desired:
+        raise RuntimeError("Matterbridge splitEntities exceeds the desired allowlist")
+    if supports_splits:
+        plugin_config["splitEntities"] = sorted(split_entities)
     plugin_config["splitByLabel"] = ""
 
-    if removed:
+    if restart_process:
         # Reserve the normal serialized transaction restart before persisting
         # the narrower allowlist.  Recovery throttling is intentionally kept
         # separate so two legitimate removal transactions can run back-to-back.
@@ -2293,6 +2652,7 @@ async def async_apply_plan(
         config,
         plan.desired,
         removed=plan.removed,
+        split_entities=matter_device_bound_entities(hass, plan.desired),
         before_matter_process_restart=before_matter_process_restart,
     )
 

@@ -99,6 +99,7 @@ def install_stubs() -> None:
     config_entries.SIGNAL_CONFIG_ENTRY_CHANGED = "config_entry_changed"
     const.EVENT_CALL_SERVICE = "call_service"
     const.EVENT_HOMEASSISTANT_STARTED = "homeassistant_started"
+    const.EVENT_STATE_CHANGED = "state_changed"
     const.CONF_ENTITY_ID = "entity_id"
     const.CONF_PORT = "port"
     const.EntityStateAttribute = EntityStateAttribute
@@ -192,6 +193,7 @@ manager_module.async_matter_manual_pairing_entities = (
 manager_module.google_native_unrepresentable_entities = (
     lambda _hass, _desired: frozenset()
 )
+manager_module.homekit_external_entities = lambda _hass, _config, _desired: frozenset()
 manager_module.matter_native_unrepresentable_entities = (
     lambda _desired: frozenset()
 )
@@ -2063,6 +2065,7 @@ async def check_matter_removal_restart_and_rollback() -> int:
         expected: frozenset[str],
         *,
         removed: frozenset[str],
+        split_entities: frozenset[str] = frozenset(),
         before_matter_process_restart: Any = None,
     ) -> bool:
         propagated.update(
@@ -2207,7 +2210,7 @@ async def check_matter_apply_process_fallback() -> int:
         calls.append(command)
         if command == "plugins":
             return [matter_snapshot().plugin]
-        if command in {"savepluginconfig", "restartplugin"}:
+        if command in {"save-plugin-config", "restartplugin"}:
             return {}
         raise AssertionError(f"Unexpected Matterbridge command: {command}")
 
@@ -2287,7 +2290,7 @@ async def check_matter_apply_process_fallback() -> int:
         fallback_calls
         == [
             "plugins",
-            "savepluginconfig",
+            "save-plugin-config",
             "plugins",
             "restartplugin",
             "wait-1",
@@ -2303,7 +2306,7 @@ async def check_matter_apply_process_fallback() -> int:
         denied_calls
         == [
             "plugins",
-            "savepluginconfig",
+            "save-plugin-config",
             "plugins",
             "restartplugin",
             "wait-1",
@@ -2331,7 +2334,7 @@ async def check_matter_restart_cancellation_marker() -> int:
     async def request(_config: Any, command: str, payload: Any = None) -> Any:
         if command == "plugins":
             return [matter_snapshot().plugin]
-        if command in {"savepluginconfig", "restartplugin"}:
+        if command in {"save-plugin-config", "restartplugin"}:
             return {}
         raise AssertionError(f"Unexpected Matterbridge command: {command}")
 
@@ -2916,7 +2919,9 @@ async def check_matter_save_barrier_and_uncertain_restart() -> int:
         _config: Any, command: str, payload: Any = None
     ) -> Any:
         nonlocal restart_calls
-        if command == "savepluginconfig":
+        if command == "save-plugin-config":
+            assert payload["pluginName"] == "matterbridge-hass"
+            assert payload["formData"]["whiteList"] == sorted(expected)
             return {}
         if command == "restartplugin":
             restart_calls += 1
@@ -2925,7 +2930,7 @@ async def check_matter_save_barrier_and_uncertain_restart() -> int:
             )
         raise AssertionError(f"Unexpected Matterbridge command: {command}")
 
-    async def persisted(_config: Any, entities: frozenset[str]) -> None:
+    async def persisted(_config: Any, entities: frozenset[str], **kwargs: Any) -> None:
         check(entities == expected, "save barrier keeps the exact allowlist")
 
     async def runtime(
@@ -3174,8 +3179,9 @@ async def check_matter_backup_completion_handshake() -> int:
 
 
 async def check_matter_restart_is_fire_and_forget() -> int:
-    """A process restart send never waits for a response from the exiting server."""
+    """A process restart keeps the socket open until the server disconnects."""
     sent: list[dict[str, Any]] = []
+    receives = []
     fail_on_close = False
     fail_during_send = False
 
@@ -3186,7 +3192,10 @@ async def check_matter_restart_is_fire_and_forget() -> int:
                 raise ConnectionResetError("simulated close during restart send")
 
         async def receive(self) -> Any:
-            raise AssertionError("A process restart must not wait for a response")
+            receives.append(True)
+            if len(receives) == 1:
+                return SimpleNamespace(type=fake_aiohttp.WSMsgType.TEXT, data='{"id":0}')
+            return SimpleNamespace(type="closed")
 
     class AsyncContext:
         def __init__(self, value: Any) -> None:
@@ -3213,6 +3222,7 @@ async def check_matter_restart_is_fire_and_forget() -> int:
 
     fake_aiohttp = ModuleType("aiohttp")
     fake_aiohttp.ClientSession = FakeClientSession
+    fake_aiohttp.WSMsgType = SimpleNamespace(TEXT=object())
     previous_aiohttp = sys.modules.get("aiohttp")
     sys.modules["aiohttp"] = fake_aiohttp
     try:
@@ -3240,7 +3250,7 @@ async def check_matter_restart_is_fire_and_forget() -> int:
         else:
             sys.modules["aiohttp"] = previous_aiohttp
     check(
-        len(sent) == 3,
+        len(sent) == 3 and len(receives) == 2,
         "Each process restart attempt sends once, including when its socket closes",
     )
     check(
@@ -3465,6 +3475,39 @@ async def check_google_native_acceptance() -> int:
         "Every linked user receives the exact native set after an entity is removed",
     )
     serialized_users.clear()
+    thermostat = state("climate.restored")
+    thermostat.state = "unavailable"
+    thermostat.attributes = {"restored": True, "min_temp": 16, "max_temp": 30}
+    states[thermostat.entity_id] = thermostat
+    expanded = expected | {thermostat.entity_id}
+    pending = await targets._google_native_sync_payload_snapshot(hass, expanded)
+    check(
+        pending["deferred_missing_state_devices"] == 1
+        and pending["native_sync_devices"] == 5
+        and not targets.google_native_unrepresentable_entities(hass, expanded),
+        "A restored unavailable thermostat without temperature_unit keeps its YAML",
+    )
+    for mode, attributes in (
+        ("cool", {"restored": True}),
+        ("unavailable", {}),
+        ("unavailable", {"restored": True, "temperature_unit": "°C"}),
+    ):
+        thermostat.state, thermostat.attributes = mode, attributes
+        try:
+            await targets._google_native_sync_payload_snapshot(hass, expanded)
+        except RuntimeError as error:
+            assert "exact-set mismatch" in str(error)
+        else:
+            raise AssertionError("An unexpected thermostat omission must still block")
+    for payload in native.payloads.values():
+        payload.append(serialized_device(thermostat.entity_id))
+    recovered = await targets._google_native_sync_payload_snapshot(hass, expanded)
+    assert recovered["native_sync_devices"] == 6
+    assert recovered["deferred_missing_state_devices"] == 0
+    for payload in native.payloads.values():
+        payload.pop()
+    del states[thermostat.entity_id]
+    serialized_users.clear()
     await targets._google_native_snapshot(hass, expected)
     check(
         not serialized_users,
@@ -3524,16 +3567,25 @@ async def check_google_native_acceptance() -> int:
 
     missing_state = states.pop("sensor.illuminance")
     try:
-        await targets._google_native_sync_payload_snapshot(hass, expected)
-    except RuntimeError as error:
+        deferred_snapshot = await targets._google_native_sync_payload_snapshot(hass, expected)
         check(
-            "configured-device state missing" in str(error),
-            "A missing HA State is not mistaken for a platform limitation",
+            deferred_snapshot["deferred_missing_state_devices"] == 1
+            and targets.google_deferred_state_entities(hass, expected) == frozenset({"sensor.illuminance"})
+            and "sensor.illuminance" not in targets._google_native_support_sets(hass, native, expected)[1],
+            "An absent observation is deferred separately, never marked unsupported or removed",
         )
-    else:
-        raise AssertionError("A configured entity without a State must fail closed")
     finally:
         states["sensor.illuminance"] = missing_state
+
+    missing_control = states.pop("light.unsupported")
+    try:
+        await targets._google_native_sync_payload_snapshot(hass, frozenset({"light.unsupported"}))
+    except RuntimeError as error:
+        check("configured-device state missing" in str(error), "An absent control still fails closed")
+    else:
+        raise AssertionError("Missing control states must block native validation")
+    finally:
+        states["light.unsupported"] = missing_control
 
     unsupported_entities.add("light.unsupported")
     native.payloads["opaque-user-a"] = []
@@ -3896,9 +3948,9 @@ async def check_google_executor_mutation_cancellation() -> int:
 
 
 async def check_single_switch_runtime() -> int:
-    """Version 0.7.1 has one enable switch and no sensor/button platforms."""
+    """Version 0.7.2 has one enable switch and no sensor/button platforms."""
     manifest = json.loads((PACKAGE / "manifest.json").read_text(encoding="utf-8"))
-    check(manifest["version"] == "0.7.1", "Manifest version matches the 0.7.1 release")
+    check(manifest["version"] == "0.7.2", "Manifest version matches the 0.7.2 release")
     check(
         "google_assistant" in manifest["after_dependencies"],
         "Native Google imports are declared as an after-dependency",
@@ -4941,28 +4993,28 @@ async def check_source_watcher_policy() -> int:
             if source_kind is const.SourceKind.DASHBOARD:
                 check(
                     hass.bus.events
-                    == ["call_service", "lovelace_updated", "entity_registry_updated"]
+                    == ["call_service", "state_changed", "lovelace_updated", "entity_registry_updated"]
                     and intervals == [15, 300]
                     and dispatcher_signals == [],
                     "Dashboard source uses push events, a source-only audit, and a five-minute target health audit",
                 )
             elif source_kind is const.SourceKind.HOMEKIT:
                 check(
-                    hass.bus.events == ["call_service"]
+                    hass.bus.events == ["call_service", "state_changed"]
                     and intervals == [60, 300]
                     and dispatcher_signals == ["config_entry_changed"],
                     "HomeKit source uses config-entry events plus a target health audit",
                 )
             elif source_kind is const.SourceKind.MANUAL:
                 check(
-                    hass.bus.events == ["call_service"]
+                    hass.bus.events == ["call_service", "state_changed"]
                     and intervals == [300]
                     and dispatcher_signals == [],
                     "Manual source still audits target health every five minutes",
                 )
             else:
                 check(
-                    hass.bus.events == ["call_service"]
+                    hass.bus.events == ["call_service", "state_changed"]
                     and intervals == [60]
                     and dispatcher_signals == [],
                     f"{source_kind.value} source uses one bounded fallback poll",
@@ -4987,6 +5039,7 @@ async def check_source_watcher_policy() -> int:
             target_hass.bus.events
             == [
                 "call_service",
+                "state_changed",
                 "lovelace_updated",
                 "entity_registry_updated",
                 "device_registry_updated",
@@ -5223,8 +5276,8 @@ async def check_homekit_event_trigger_and_queue() -> int:
     finally:
         manager_module.asyncio.sleep = original_sleep
     check(
-        calls == ["startup_scan"],
-        "The mandatory startup scan absorbs source events because it reads the latest state",
+        calls == ["startup_scan", "homekit_config_entry_updated"],
+        "An event during startup receives one follow-up after the active scan",
     )
     check(not task.cancelled(), "A HomeKit event never self-cancels the active transaction")
     check(
@@ -5451,11 +5504,11 @@ async def check_startup_listener_lifecycle() -> int:
 
     manager.schedule = record_schedule
     await manager.async_start()
-    check(len(manager._unsubscribers) == 6, "Startup listener is initially tracked")
+    check(len(manager._unsubscribers) == 7, "Startup listener is initially tracked")
 
     hass.bus.once_callback(SimpleNamespace(event_type="homeassistant_started"))
     check(
-        len(manager._unsubscribers) == 5 and hass.bus.once_unsubscribe_calls == 0,
+        len(manager._unsubscribers) == 6 and hass.bus.once_unsubscribe_calls == 0,
         "Fired startup listener removes only its manager-side stale handle",
     )
     check(
@@ -5464,7 +5517,7 @@ async def check_startup_listener_lifecycle() -> int:
     )
     await manager.async_stop()
     check(
-        hass.bus.normal_unsubscribe_calls == 3 and hass.bus.once_unsubscribe_calls == 0,
+        hass.bus.normal_unsubscribe_calls == 4 and hass.bus.once_unsubscribe_calls == 0,
         "Manager stop must not unsubscribe a fired one-time listener again",
     )
     check(
@@ -7064,7 +7117,7 @@ async def check_homekit_pending_prune_defers_accessory_creation() -> int:
             yaml_backup_paths=(),
         )
 
-    async def create_accessory(_hass: Any, entity_id: str) -> Any:
+    async def create_accessory(_hass: Any, entity_id: str, **kwargs: Any) -> Any:
         nonlocal actual
         lifecycle_calls.append("create")
         check(
@@ -7370,7 +7423,7 @@ async def check_homekit_create_cancellation_persistence() -> int:
     ) -> dict[str, Any]:
         return {"loaded": True}
 
-    async def create_accessory(_hass: Any, entity_id: str) -> Any:
+    async def create_accessory(_hass: Any, entity_id: str, **kwargs: Any) -> Any:
         check(entity_id == "camera.new", "The deferred camera is created exactly")
         hass.config_entries.homekit_entries.append(
             FakeEntry(

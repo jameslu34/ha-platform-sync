@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -99,7 +100,11 @@ def extract_dashboard_entities(config: Mapping[str, Any], view_path: str) -> Sou
             walk_list(value, room)
 
     walk(view)
-    revision = json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
+    # Catch missed editor events even if a card retains the same entity ID.
+    # Do not retain dashboard contents in the snapshot or diagnostics.
+    revision = hashlib.sha256(
+        json.dumps(view, sort_keys=True, default=str, separators=(",", ":")).encode()
+    ).hexdigest()
     return SourceSnapshot(frozenset(ordered), rooms, revision)
 
 
@@ -255,12 +260,35 @@ async def async_find_apple_tv_entities(hass: HomeAssistant) -> frozenset[str]:
         entry.entry_id for entry in hass.config_entries.async_entries("apple_tv")
     }
     device_registry = dr.async_get(hass)
-    apple_device_ids = {
-        device.id
-        for device in device_registry.devices.values()
-        if set(getattr(device, "config_entries", ())) & apple_entry_ids
-    }
+    device_entries = getattr(dr, "async_entries_for_config_entry", None)
+    if callable(device_entries):
+        apple_device_ids = {
+            device.id
+            for entry_id in apple_entry_ids
+            for device in device_entries(device_registry, entry_id)
+        }
+    else:
+        apple_device_ids = {
+            device.id
+            for device in device_registry.devices.values()
+            if set(getattr(device, "config_entries", ())) & apple_entry_ids
+        }
     registry = er.async_get(hass)
+    entity_entries = getattr(er, "async_entries_for_config_entry", None)
+    device_entities = getattr(er, "async_entries_for_device", None)
+    if callable(entity_entries) and callable(device_entities):
+        return frozenset(
+            [
+                entity.entity_id
+                for entry_id in apple_entry_ids
+                for entity in entity_entries(registry, entry_id)
+            ]
+            + [
+                entity.entity_id
+                for device_id in apple_device_ids
+                for entity in device_entities(registry, device_id)
+            ]
+        )
     return frozenset(
         entity.entity_id
         for entity in registry.entities.values()

@@ -1,6 +1,6 @@
 # Cross-Platform Device Sync: Complete User Guide
 
-> Applies to version: 0.7.1
+> Applies to version 0.7.2
 > English name: Cross-Platform Device Sync
 > Traditional Chinese name: 裝置平台同步
 
@@ -479,10 +479,35 @@ layout again. It does not alter filters or pairing data during this recovery.
 
 ### When a dashboard source changes
 
-Dashboard or related entity information changes normally trigger a check
-quickly. Several changes made close together are combined to avoid repeated
-updates. A local-only dashboard fingerprint check runs about every 15 seconds
-as a fallback; unchanged dashboards do not contact or rewrite target platforms.
+An enabled profile scans all targets when Home Assistant finishes startup or
+the integration reloads. The first event starts a fixed two-second window.
+Events during a scan queue another pass. A local check of the selected views
+every 15 seconds catches missed edits without contacting targets on unchanged views.
+
+Startup, global YAML reload and manual sync always refresh Google. Reconnecting
+with unchanged discovery data does not resend the same list. Missing split
+endpoints stay pending on matterbridge-hass 1.6.1. Known incompatible labels
+and types skip restart attempts. Changing the label or type allows a new check.
+
+Selected entity discovery and device capability changes also trigger a check.
+Ordinary on/off or measurement changes do not trigger an exposure rewrite.
+If a sensor or binary sensor has no Home Assistant State, its configured
+exposure is retained and marked pending. Healthy devices continue to sync;
+the missing sensor is not reported as unsupported or successfully exposed.
+When its State returns, Google is asked to synchronize again. A five-minute
+target health audit covers a missed discovery event. Controls and security
+systems still require a State before native Google validation can proceed.
+
+With a compatible matterbridge-hass plugin (e.g. 1.6.1), selected entities linked to an HA device are represented in
+`splitEntities` as well as the exact entity-only `whiteList`. This lets the
+plugin create individual endpoints without broadening exposure to the parent
+device. Periodic checks also repair mapping drift with an unchanged source.
+Split selections must be a subset of the allowlist; label filters stay blank.
+
+Version 1.7.0 removed `splitEntities`. Check `exact_split_supported` and
+`pending_endpoint_count` in diagnostics. Preview reports unmatched selections
+under `plans.matter.runtime.pending_endpoint_entities`. An opted-out HomeKit
+bridge remains independent and can expose additional devices.
 
 ### When a HomeKit source changes
 

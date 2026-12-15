@@ -23,6 +23,12 @@ jobs:
         run: python tests/simulate_acceptance.py
       - name: Run adapter and safety acceptance simulation
         run: python tests/simulate_adapter_acceptance.py
+      - name: Run durable synchronization regression tests
+        run: python tests/test_durable_sync.py
+      - name: Test automatic exposure and scheduler reliability
+        run: |
+          python tests/test_automatic_exposure.py
+          python tests/test_event_reliability.py
       - name: Run HomeKit lifecycle and native notification tests
         run: |
           python tests/test_homekit_lifecycle.py

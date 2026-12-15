@@ -60,6 +60,8 @@ def _plan_summary(plan: dict[str, Any]) -> dict[str, Any]:
             plan.get("not_exposed_platform_unsupported", ())
         ),
         "no_native_device_type": len(plan.get("no_native_device_type", ())),
+        "deferred_missing_state": len(plan.get("deferred_missing_state", ())),
+        "externally_managed": len(plan.get("externally_managed", ())),
         "runtime": {
             key: value
             for key, value in runtime.items()
@@ -124,6 +126,9 @@ async def async_get_config_entry_diagnostics(hass, entry):
                 for platform, plan in state.plans.items()
             },
             "has_error": state.error is not None,
+            "deferred_missing_state_count": len(
+                state.plans.get("google", {}).get("deferred_missing_state", ())
+            ),
             "error_code": _safe_error_code(state.error),
             "error_stage": getattr(state, "error_stage", None),
             "rollback_status": state.rollback_status,

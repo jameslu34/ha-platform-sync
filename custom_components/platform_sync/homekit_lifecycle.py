@@ -207,6 +207,8 @@ def _strict_single_entity(entry: Any) -> str:
         raise HomeKitLifecycleError(
             "A prunable HomeKit entry has no exact nested effective filter"
         )
+    if any(key not in HOMEKIT_FILTER_KEYS for key in entity_filter):
+        raise HomeKitLifecycleError("A prunable HomeKit entry has unknown filter rules")
     values = entity_filter.get("include_entities")
     if not isinstance(values, (list, tuple)) or len(values) != 1:
         raise HomeKitLifecycleError(

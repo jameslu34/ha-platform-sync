@@ -137,6 +137,20 @@ class FakeHass:
 
 
 class HomeKitPairingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_disabled_and_unloaded_broad_bridge_is_inactive(self):
+        hass = FakeHass()
+        bridge = FakeEntry("legacy", "", source="user", entity_filter={})
+        bridge.data["homekit_mode"] = "bridge"
+        bridge.disabled_by = "user"
+        bridge.state = "loaded"
+        hass.config_entries.entries.append(bridge)
+        with self.assertRaises(pairing.HomeKitExposureConflictError):
+            await pairing.async_create_homekit_accessory(hass, "camera.stairs")
+        bridge.state = "not_loaded"
+        entry, _ = await pairing.async_create_homekit_accessory(hass, "camera.stairs")
+        self.assertEqual(pairing.homekit_entry_entities(entry), {"camera.stairs"})
+        self.assertEqual(len(hass.config_entries.entries), 2)
+
     async def test_create_exact_native_accessory_and_requirement(self) -> None:
         hass = FakeHass()
         entry, requirement = await pairing.async_create_homekit_accessory(
