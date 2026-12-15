@@ -1841,7 +1841,17 @@ async def async_refresh_missing_media(
             if not entity_id.startswith("media_player."):
                 continue
             state = hass.states.get(entity_id)
-            if state is None or not get_media_player_features(state):
+            if state is None:
+                continue
+            supported = get_media_player_features(state)
+            if not supported:
+                continue
+            # HA rejects the whole accessory if any explicitly configured
+            # feature is unavailable. Leave the paired bridge and YAML alone.
+            configured = (entry.options or {}).get("entity_config", {})
+            settings = configured.get(entity_id, {}) if isinstance(configured, Mapping) else {}
+            required = settings.get("feature_list") if isinstance(settings, Mapping) else None
+            if required and any(feature not in supported for feature in required):
                 continue
             key = (entry.entry_id, entity_id)
             pending.add(key)
@@ -2141,14 +2151,14 @@ async def _reload_homekit_entries(
                         await asyncio.sleep(0.25)
                 if await hass.config_entries.async_reload(entry.entry_id) is False:
                     raise RuntimeError(f"HomeKit {action} failed")
-                if _state_value(entry) != "loaded":
-                    raise RuntimeError(
-                        "HomeKit config entry did not return to loaded"
-                    )
-                if _homekit_runtime_running(entry) is not True:
-                    raise RuntimeError(
-                        "HomeKit runtime did not return to a verifiably running state"
-                    )
+                # HA can return a loaded config entry before the listener
+                # finishes starting. Share the existing reload deadline and
+                # never send a second reload to a warming bridge.
+                while _state_value(entry) == "loaded":
+                    if _homekit_runtime_running(entry) is True:
+                        return
+                    await asyncio.sleep(0.25)
+                raise RuntimeError("HomeKit config entry did not return to loaded")
         except TimeoutError as error:
             raise RuntimeError(f"HomeKit {action} timed out") from error
 

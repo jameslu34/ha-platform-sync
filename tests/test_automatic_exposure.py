@@ -246,6 +246,13 @@ async def check_missing_media():
         return True
     hass.config_entries.async_reload = reload
     assert target.homekit_new_accessory_mode_entities(hass, config, expected) == set()
+    # Native validation rejects the whole player when a requested feature
+    # is unsupported. Repeated bridge reloads cannot repair this configuration.
+    player_options = {'feature_list': {'on_off': {}, 'play_pause': {}}}
+    main.options['entity_config'] = {entity: player_options}
+    assert not await target.async_refresh_missing_media(hass, config, expected, attempts)
+    assert not calls and not attempts and 'on_off' in player_options['feature_list']
+    util.get_media_player_features = lambda state: ['play_pause', 'on_off']
     assert await target.async_refresh_missing_media(hass, config, expected, attempts)
     assert not await target.async_refresh_missing_media(hass, config, expected, attempts)
     assert calls == ['main']

@@ -1870,11 +1870,11 @@ class PlatformSyncManager:
                     and TargetPlatform.HOMEKIT in self.config.targets
                     and homekit_logical_plan is not None
                 ):
+                    error_stage = "homekit_lifecycle"
                     # Matter persistence/restart can outlast the debounce window.
                     # A device may be back on the dashboard by the time a
                     # previously confirmed removal would actually take place.
                     if homekit_prune_ready or homekit_accessory_deferred:
-                        error_stage = "homekit_lifecycle"
                         latest = await async_read_source(self.hass, self.config)
                         if latest.fingerprint != source.fingerprint:
                             self._clear_homekit_prune_confirmation()
@@ -2072,6 +2072,7 @@ class PlatformSyncManager:
                     and not self.state.homekit_restart_required
                     and not homekit_prune_candidates
                 ):
+                    error_stage = "homekit_media_refresh"
                     pending_media = [
                         e for e in hk_runtime["missing_accessories"]
                         if e.startswith("media_player.")
@@ -2088,6 +2089,7 @@ class PlatformSyncManager:
                         )
                         runtime[TargetPlatform.HOMEKIT]["media_bridge_refreshed"] = True
                 matter_requirements: list[ManualPairingRequirement] = []
+                error_stage = "homekit_external_readback"
                 if (
                     TargetPlatform.HOMEKIT in self.config.targets
                     and homekit_external_entities(

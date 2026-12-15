@@ -127,6 +127,42 @@ def test_watch():
     print('PASS: selected view content, unrelated view, watched entity rename')
 
 
+async def test_late_homekit_start():
+    entry = fixture.FakeEntry('main')
+    hass = fixture.FakeHass([entry])
+    starts = []
+    runtime = entry.runtime_data.homekit
+
+    async def reload(entry_id):
+        starts.append(entry_id)
+        runtime.status = 0
+        if len(starts) == 1:
+            asyncio.get_running_loop().call_soon(setattr, runtime, 'status', 1)
+        return True
+
+    hass.config_entries.async_reload = reload
+    target = fixture.targets
+    async def refresh():
+        await target._reload_homekit_entries(
+            hass, [entry], {'main': entry.runtime_data}, force_reload=True
+        )
+
+    await asyncio.wait_for(refresh(), 2)
+    assert starts == ['main'] and runtime.status == 1
+    previous = target.HOMEKIT_RELOAD_TIMEOUT
+    target.HOMEKIT_RELOAD_TIMEOUT = 0.03
+    try:
+        await refresh()
+    except RuntimeError as exc:
+        assert 'timed out' in str(exc)
+    else:
+        raise AssertionError('A stopped bridge must never pass the reload check')
+    finally:
+        target.HOMEKIT_RELOAD_TIMEOUT = previous
+    assert starts == ['main', 'main']
+    print('PASS: late HomeKit listener, single reload, timeout for a stopped runtime')
+
+
 def test_matter_split_limits():
     sensor = 'sensor.indoor'
     binary = 'binary_sensor.indoor'
@@ -156,6 +192,7 @@ async def main():
     await test_window_and_startup()
     test_watch()
     test_matter_split_limits()
+    await test_late_homekit_start()
     await asyncio.wait_for(test_google_refresh(), 3)
 
 

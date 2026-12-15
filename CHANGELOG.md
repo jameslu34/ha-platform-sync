@@ -17,6 +17,10 @@ and this project follows [Semantic Versioning](https://semver.org/).
   discovery metadata without resending the same list on ordinary reconnects.
 - Exclude explicitly disabled and unloaded HomeKit entries from the final
   duplicate check while retaining the active accessory safeguards.
+- Allow a reloaded HomeKit listener to finish starting within its existing
+  deadline. Attribute media refresh failures to the correct platform.
+  Skip ineffective bridge reloads when the configured media features exceed
+  the current player's capabilities. Leave the user's configuration intact.
 - Limit rediscovery restarts for unresolved Matter endpoints and skip known
   incompatible 1.6.1 split labels and problem sensors.
 - Use Matterbridge's `/api/save-plugin-config` method for updates and rollback.
